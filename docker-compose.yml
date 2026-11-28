@@ -1,0 +1,105 @@
+name: domain-monitor
+
+services:
+  init:
+    image: alpine:3.20
+    user: "0:0"
+    command:
+      - sh
+      - -c
+      - |
+        mkdir -p /data/sessions
+        chown -R 1000:1000 /data
+        chmod 0775 /data /data/sessions
+    volumes:
+      - domain_data:/data
+    restart: "no"
+
+  python-api:
+    build:
+      context: .
+      dockerfile: docker/python/Dockerfile
+    env_file:
+      - .env
+    environment:
+      DB_PATH: /data/domain_monitor.sqlite
+    volumes:
+      - domain_data:/data
+    depends_on:
+      init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python", "-m", "app.healthcheck"]
+      interval: 20s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    restart: unless-stopped
+
+  worker:
+    build:
+      context: .
+      dockerfile: docker/python/Dockerfile
+    command: ["python", "-m", "app.worker"]
+    env_file:
+      - .env
+    environment:
+      DB_PATH: /data/domain_monitor.sqlite
+    volumes:
+      - domain_data:/data
+    depends_on:
+      init:
+        condition: service_completed_successfully
+      python-api:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-m", "app.worker_healthcheck"]
+      interval: 30s
+      timeout: 10s
+      retries: 4
+      start_period: 60s
+    restart: unless-stopped
+
+  php:
+    build:
+      context: .
+      dockerfile: docker/php/Dockerfile
+    env_file:
+      - .env
+    environment:
+      DB_PATH: /data/domain_monitor.sqlite
+      SESSION_PATH: /data/sessions
+      PYTHON_API_URL: http://python-api:8000
+    volumes:
+      - domain_data:/data
+    depends_on:
+      init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "php", "-r", "exit(@fsockopen('127.0.0.1',9000)?0:1);"]
+      interval: 20s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    restart: unless-stopped
+
+  nginx:
+    build:
+      context: .
+      dockerfile: docker/nginx/Dockerfile
+    ports:
+      - "${APP_PORT:-8097}:8080"
+    depends_on:
+      php:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8080/health || exit 1"]
+      interval: 20s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    restart: unless-stopped
+
+volumes:
+  domain_data:
+    name: domain_monitor_data
